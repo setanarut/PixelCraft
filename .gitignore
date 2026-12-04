@@ -1,0 +1,28 @@
+/target/
+/AppDir/
+/dist/
+/*.AppImage
+
+# Generated verification logs and local development notes.
+/checks/*.log
+/PROGRESS.md
+/IMPLEMENTATION.md
+
+# Local environment files and desktop metadata.
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+**/key.properties
+**/signing-credentials.json
+.DS_Store
+Thumbs.db
+
+# Generated native runtimes (built from verified source).
+/runtime/webp/
+/runtime/macos/
+
+
+# Python check helpers
+__pycache__/

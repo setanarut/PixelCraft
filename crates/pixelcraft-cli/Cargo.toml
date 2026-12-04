@@ -1,0 +1,10 @@
+[package]
+name = "pixelcraft-cli"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+pixelcraft-core = { path = "../pixelcraft-core" }
+pixelcraft-automation = { path = "../pixelcraft-automation" }
+serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"] }

@@ -1,0 +1,295 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "default frame duration",
+      "group": "animation",
+      "value": 100,
+      "unit": "ms",
+      "source": "doc::Sprite::Sprite 0x617e40"
+    },
+    {
+      "name": "minimum frame duration",
+      "group": "animation",
+      "value": 1,
+      "unit": "ms",
+      "source": "doc::Sprite::setFrameDuration 0x61a420; native_function_disassemble ev_191ac27d385689c1e5621fa4eb0a424e4668ed37a2667562269756a622e1b04d"
+    },
+    {
+      "name": "maximum frame duration",
+      "group": "animation",
+      "value": 65535,
+      "unit": "ms",
+      "source": "doc::Sprite::setFrameDuration 0x61a420; native_function_disassemble ev_191ac27d385689c1e5621fa4eb0a424e4668ed37a2667562269756a622e1b04d"
+    },
+    {
+      "name": "default brush size",
+      "group": "drawing",
+      "value": 1,
+      "unit": "px",
+      "source": "ToolPref::Brush constructor 0x375c10; ev_84819a165a6528e2aacd600293a4c08d6cf235425805c93ccaeb89eb59a88bea"
+    },
+    {
+      "name": "fill connectivity",
+      "group": "drawing",
+      "value": 4,
+      "source": "ToolPref::Floodfill constructor 0x376670 enum 0; installed pref.xml maps 0 to FOUR_CONNECTED"
+    },
+    {
+      "name": "line rasterization",
+      "group": "drawing",
+      "value": "integer continuous endpoints",
+      "source": "doc::algo_line_continuous 0x5cb800"
+    },
+    {
+      "name": "new canvas width",
+      "group": "canvas",
+      "value": 32,
+      "unit": "px",
+      "source": "GlobalPref::NewFile constructor 0x36b560; ev_0b33fe42bcb4cbfeca2e092fbfb90845652cf5cd31e40f3e5c8dc9d4b711b17c"
+    },
+    {
+      "name": "new canvas height",
+      "group": "canvas",
+      "value": 32,
+      "unit": "px",
+      "source": "GlobalPref::NewFile constructor 0x36b560; ev_0b33fe42bcb4cbfeca2e092fbfb90845652cf5cd31e40f3e5c8dc9d4b711b17c"
+    },
+    {
+      "name": "demo width",
+      "group": "canvas",
+      "value": 48,
+      "unit": "px",
+      "estimated": true
+    },
+    {
+      "name": "maximum brush size",
+      "group": "drawing",
+      "value": 64,
+      "unit": "px",
+      "source": "app::ContextBar::BrushSizeField 0x253050; native_function_pseudocode ev_5598869494a7abf4f39d06f29193b9deac86fc01207474f0ccd7a81a49d45115 (UI input limit)"
+    },
+    {
+      "name": "normal alpha blend",
+      "group": "drawing",
+      "value": "M(a,b)=((a*b+128)+((a*b+128)>>8))>>8; A=s+d-M(s,d); C=dst+trunc((src-dst)*s/A)",
+      "source": "doc::rgba_blender_normal 0x5e81e0; ev_821f8fa80d93b2ce55cfbe7f3c6809a9e49134f116f8f8af3a438d864fbec6fa; transparent branches in MECHANICS.md"
+    },
+    {
+      "name": "grayscale luma conversion",
+      "group": "color",
+      "value": "Y=floor((2126*R+7152*G+722*B)/10000); preserve alpha",
+      "source": "doc::rgba_to_graya_using_luma 0x5f7170; native_function_pseudocode ev_b3bd20c7de1394f17ad16847d892a2a329bcbbe24c08c58abb94cb04374eece9; assembly ev_e86fd3d67feb70ea03f414eac482181d11c32b8605b6293211b326b621c63028"
+    },
+    {
+      "name": "Lua RGBA image drawing",
+      "group": "scripting",
+      "value": "normal integer alpha blend; truncate signed channel division; skip packed-zero mask",
+      "source": "Image_drawImage 0x3d2bb0 -> blend_image 0x5efb30 -> RGBA template 0x5eff40 -> get_rgba_blender 0x5ef7d0 -> rgba_blender_normal 0x5e81e0; ev_db08cb397bdee123a1f98e80fbf399af866a7b5db87f61df1f18268fac676296; ev_821f8fa80d93b2ce55cfbe7f3c6809a9e49134f116f8f8af3a438d864fbec6fa"
+    },
+    {
+      "name": "Lua explicit frame insertion",
+      "group": "scripting",
+      "value": "newFrame(f) inserts copied pixels and duration at f+1; returns frame handle f; omitted argument appends and returns appended frame",
+      "source": "Sprite_newFrame 0x3f3b10 -> DocApi::addFrame 0x19f0b0 -> copyFrame 0x19f0d0 -> cmd::CopyFrame::onExecute 0x40d680; assembly ev_346a85fed2cc064370861c1293a2e3b47ee25367f8710f410aa65a173b902e52 and ev_5ba1c0c35a2adaf09e9d664b6eae3ab7b89ac3daa036f7e29aff5374cd5a5070"
+    },
+    {
+      "name": "Lua empty frame insertion",
+      "group": "scripting",
+      "value": "newEmptyFrame(f) inserts before f and returns f; omitted argument appends; timing inherits preceding frame (old first at slot 1)",
+      "source": "Sprite_newEmptyFrame 0x3f3d80 -> DocApi::addEmptyFrame 0x19f250 -> AddFrame::onExecute 0x406d10 -> Sprite::addFrame 0x61a140; assembly ev_a1000165a7d86428f85993e0d077f2b0abb2ede5f626ae3c93d41927c00c5ead and ev_ccbfe1c1107895d2dcfc312e45fcb2ee98e70c49789375c1ffce13fe3e168956"
+    },
+    {
+      "name": "frame command insertion",
+      "group": "scripting",
+      "value": "NewFrame and NewEmptyFrame insert at active zero-based index+1; copy retains source duration and pixels; empty retains preceding duration",
+      "source": "NewFrameCommand::onExecute 0x45cfa0 -> DocApi::addFrame 0x19f0b0 / addEmptyFrame 0x19f250; assembly ev_fdabe0d53fa3a2ede74a2c9fdca77816e2e9b4dad3e8000e8af3aa8eb55d415b; original selection notification behavior not established"
+    },
+    {
+      "name": "Lua duration numeric conversion",
+      "group": "scripting",
+      "value": "double(seconds)*1000 -> truncating signed int32 -> clamp 1..65535; x86_64 masked-invalid overflow/NaN -> 1 ms",
+      "source": "Frame_set_duration 0x3ce440 -> SetFrameDuration 0x415570 / onExecute 0x4155d0 -> Sprite::setFrameDuration 0x61a420; assembly ev_aa31e01a1cf6a6d1c0f28ac6a2b28e5a9d3751947fb5fc23a0446e1d7e5ab1f9; constant ev_699b48c44b272501962cd2668b4046414868b581c1936ea10e907bb3224f2131; clamp ev_191ac27d385689c1e5621fa4eb0a424e4668ed37a2667562269756a622e1b04d"
+    },
+    {
+      "name": "Lua opacity failed conversion",
+      "group": "scripting",
+      "value": "Failed integer conversion -> 0; floor for successful inputs in 0..255; out-of-range byte storage remains a compatibility limit",
+      "source": "Layer_set_opacity 0x3dd4a0 / Cel_set_opacity 0x50e0a0 -> lua_tointegerx 0x53eab0 -> luaV_tointeger 0x554930; completed fallback pseudocode ev_86884a0977896d1132728c6a5f51de3bf04988467462d8e6697c1c145f791041; helper assembly ev_b61fb1d1b48dde568a63059ea8a697ade63361618fa834b7d8ee9df71eea5715 and ev_8c466bf72f0fa667eb554957e12414689f0c6ba20d4452ea7599785f2a643093; full limits in MECHANICS.md"
+    },
+    {
+      "name": "factory drawing colors",
+      "group": "color",
+      "value": "foreground RGBA(255,255,255,255); background RGBA(0,0,0,255)",
+      "source": "GlobalPref::ColorBar constructor 0x366d20 -> Color::fromRgb 0x16a5c0; ev_4871039251c8a168500125848f8100cb630856b45868ecf34e477564a78385ec; app/evidence/color_factory_defaults.asm"
+    },
+    {
+      "name": "shared drawing colors",
+      "group": "color",
+      "value": "Current foreground/background RGBA remain shared across sprite tabs; normal swap exchanges complete RGBA values",
+      "source": "ColorBar::onFgColorButtonChange 0x22cea0 and onBgColorButtonChange 0x22d0c0 -> Preferences singleton; SwitchColorsCommand::onExecute 0x499b60; ev_2dcbeb354b3038f825624bbc41f2de3e6dd2d91c999d33e9a9f9d73781f8849d; ev_0316730d1edd7ddff5deb6e9c3311eb2b06d9989a35a7a1a2f4d25622bf92352"
+    },
+    {
+      "name": "Lua packed RGBA conversion",
+      "group": "scripting",
+      "value": "I(v)=int64 floor conversion, failure 0; U=I&255; rgba=U(r)|(U(g)<<8)|(U(b)<<16)|(U(a)<<24); omitted/nil alpha=255; extract byte after I conversion",
+      "source": "PixelColor_rgba 0x3e2100; extractors 0x3e21a0/0x3e21d0/0x3e2200/0x3e2230 -> lua_tointegerx 0x53eab0 -> luaV_tointeger 0x554930; ev_0c362b05d308707e98d280b99ead05cd3f06215fe946c2f04c2aba13f67cecd1; evidence/pixelcolor_rgba.asm; limits in MECHANICS.md"
+    },
+    {
+      "name": "Lua drawing color getters",
+      "group": "scripting",
+      "value": "Copy current foreground/background RGBA per read; standalone defaults white opaque foreground, black opaque background; desktop worker uses invocation snapshot",
+      "source": "App_get_fgColor 0x50ac90 (Preferences+0x4730), App_get_bgColor 0x50ae00 (+0x4820), GlobalPref::ColorBar 0x366d20; ev_dd3e21f9df2a8bbdb3a24fb25f9af88c21424bdc2aeba043dbffd052ee0ed767; ev_8ad8c2afe2eadf8448626ef623d57ef4be2b096cfba254d2d81f5410f72fb0f3; limits in MECHANICS.md"
+    },
+    {
+      "name": "Lua RGB table construction",
+      "group": "scripting",
+      "value": "Non-nil r selects r/g/b/a, else non-nil red selects red/green/blue/alpha; missing RGB=0, missing alpha=255; supplied channels signed32(I(v)) without saturation; RGB copies preserve values",
+      "source": "Color_new 0x3c54a0 -> Color::fromRgb 0x16a5c0 and lua_tointegerx 0x53eab0 -> luaV_tointeger 0x554930; completed pseudocode ev_e3391ea5d6f591f7440051acc25ba72878947603d4cfcf7370cb554470dcd309; assembly ev_e15bd624ea78eb0761226710ff962f1b10fe28ec27bdbc385597543d6746b2e6; evidence/color_constructor.asm; limits in MECHANICS.md"
+    },
+    {
+      "name": "Lua mutable RGB Color packing",
+      "group": "scripting",
+      "value": "RGB assignment replaces signed32(I(v)); alpha clamps signed32(I(v)) to 0..255; rgbaPixel packs current low-byte channels per read, read-only",
+      "source": "Color_get_rgbaPixel 0x3c69b0 -> color_for_target_mask 0x16dc90; RGB setters 0x3c5c90/0x3c5d70/0x3c5e50 -> fromRgb 0x16a5c0; alpha 0x3c5f30 -> setAlpha 0x16cdc0; ev_7105ca60f7d8b9ede0e31635a0e90e9346c63858a01e2b66a620d411433cd0b0; evidence/color_mutation.asm; limits in MECHANICS.md"
+    },
+    {
+      "name": "Lua RGB Color gray conversion",
+      "group": "scripting",
+      "value": "trunc(((signed32(max(R,G,B)+min(R,G,B)))/255.0)*0.5*255.0)",
+      "source": "Color::getGray 0x16c2b0 -> gfx::Hsl(Rgb) 0x6913b0; ev_cb4b93a186f1ca43bf524dca5698f19da1edac3405b8c0dbc13919067ec6c73c; ev_06449ab7507c36c2a8b586137de8358ba30c262c7019c03032beab4787c89ee7"
+    },
+    {
+      "name": "Lua Color grayPixel packing",
+      "group": "scripting",
+      "value": "(gray&255)|((alpha&255)<<8)",
+      "source": "Color_get_grayPixel 0x3c6a20 -> color_for_target_mask 0x16dc90; ev_83e556a462e586246746ec902ef1327e4b5dc8af53ba1c97c63702001d9b98a4; ev_81ff27c9fa2eef77eb90f338c9be7f72be01081fd912576bce5d73f3dd93d69e"
+    },
+    {
+      "name": "Lua gray assignment",
+      "group": "scripting",
+      "value": "G=signed32(I(v)); preserve alpha without clamp; RGB assignment replaces gray representation; grayPixel masks low bytes",
+      "source": "Color_set_gray 0x3c6920 -> Color::fromGray 0x16a620; Color_set_red 0x3c5c90; ev_5f28e1a29d293f49fc69605161ce6a995787e569dcade83312d0fa879d2a709c; ev_46b28f301ef06ad6f24ad99a51d0496f5101113c40ae3400056889c819a7e16b; evidence/color_gray_assignment.asm; limits in MECHANICS.md"
+    },
+    {
+      "name": "gray table constructor conversion",
+      "group": "scripting",
+      "value": "gray: double to signed32 truncation; alpha: floor integer then signed32; alpha default 255",
+      "source": "Color_new 0x3c54a0 (gray branch 0x3c5a3e..0x3c5acc), Color::fromGray 0x16a620; ev_e3391ea5d6f591f7440051acc25ba72878947603d4cfcf7370cb554470dcd309; ev_e15bd624ea78eb0761226710ff962f1b10fe28ec27bdbc385597543d6746b2e6"
+    },
+    {
+      "name": "Lua indexed Color input conversion",
+      "group": "scripting",
+      "value": "N=signed32(I(v)); I integer identity or signed64 floor numeric conversion, failed conversion zero; constructor and assignment store representation 5 and N at +8; assignment replaces gray state",
+      "source": "Color_new 0x3c54a0, Color_set_index 0x3c6860 -> lua_tointegerx 0x53eab0 -> luaV_tointeger 0x554930; Color::fromIndex 0x16a630; Color::getIndex 0x16cbb0; evidence/color_index_pseudocode.json; limits in MECHANICS.md"
+    },
+    {
+      "name": "Color equality for represented RGB gray and index",
+      "group": "scripting",
+      "value": "Different representation tags are unequal; RGB compares stored R,G,B,A; gray compares G,A; index compares I; no pixel-byte wrapping",
+      "source": "Color_eq 0x3c5c10 -> Color::operator== 0x16c3f0; ev_122d02c2349f0eaaa1ab992fb12a1966cba4500a25984ac984c92f389902c905; assembly ev_2ec9953a1f6e7219cb8c8358333eeee5cf577457c5bcb12b559f618303638449; jump table ev_7c5b3b3ef5155c0ccf211c8d2f6a1fad6b817c22cd188a030b5b72daad72835a"
+    },
+    {
+      "name": "HSV edits discard previous gray state",
+      "group": "scripting",
+      "value": "HSV component assignment replaces the represented value and preserves alpha; clear stale gray/index payload. Native tag 2 stores doubles H/S/V at +8/+16/+24 and alpha at +32; RGB-backed conversion remains approximate",
+      "source": "Color_set_hsvHue 0x3c5fa0, Color_set_hsvSaturation 0x3c6090, Color_set_hsvValue 0x3c6180 -> Color::fromHsv 0x16a5e0; evidence/color_hsv_mutation.json; factory assembly ev_411c06400636413ebfb32a9d5065850c091c583281a0df0f07273593d925ae18; limits in MECHANICS.md"
+    },
+    {
+      "name": "Lua HSL mutation stores represented doubles",
+      "group": "scripting",
+      "value": "HSL tag 3; H/S/L doubles +8/+16/+24; alpha +32; replace full 40 bytes",
+      "source": "Color_set_hslHue 0x3c6270, Color_set_hslSaturation 0x3c6360, Color_set_hslLightness 0x3c6450 -> fromHsl 0x16a600; ev_63b0b702fc5ac666b087813424ede543e30584ff1cb41d725f25c046a5bc8a71"
+    },
+    {
+      "name": "Lua HSL equality tolerances",
+      "group": "scripting",
+      "value": "same representation; abs(dH)<0.001, abs(dS)<0.00001, abs(dL)<0.00001; exact alpha",
+      "source": "Color::operator== 0x16c3f0; ev_2ec9953a1f6e7219cb8c8358333eeee5cf577457c5bcb12b559f618303638449; constants ev_47584876770b5650099d9d0ce39ca70e8f721050419bbe1b8742e45c558b3b26 and ev_596af021f987cb4272aef163e7dad9c39b7c5011046983b7e1294446cfaf1524"
+    },
+    {
+      "name": "Lua HSL gray uses stored lightness",
+      "group": "scripting",
+      "value": "signed32 trunc(L*255); grayPixel=(gray&255)|((alpha&255)<<8)",
+      "source": "Color::getGray 0x16c2b0; ev_7533296ec8ca2301e66c93dff920987883d6536509c257712f2c659199ffb0bb; tag table evidence/hsl-data-tables.json"
+    },
+    {
+      "name": "HSL table construction",
+      "group": "scripting",
+      "value": "select by l/lightness; retain HSL doubles; separate short/long fields; alpha default255 or signed32 floor conversion",
+      "source": "Color_new 0x3c54a0 -> fromHsl 0x16a600; ev_8f616ea4abbe1759c2172730e27f3036d738b1f691cc83072402211fe9eac114; ev_e4ec748b33d27705fb9154559dc5bf2eb563960013d34b0e538c8d48a7e57bdf"
+    },
+    {
+      "name": "gray precedes index in Color tables",
+      "group": "scripting",
+      "value": "nonnil gray selects representation 4 before index; G=trunc_signed32(number(gray)); alpha default255 or signed32 floor conversion of long alpha",
+      "source": "Color_new 0x3c54a0, gray test 0x3c5a35 before index test 0x3c5a82; fromGray 0x16a620; ev_8f616ea4abbe1759c2172730e27f3036d738b1f691cc83072402211fe9eac114; ev_e4ec748b33d27705fb9154559dc5bf2eb563960013d34b0e538c8d48a7e57bdf"
+    },
+    {
+      "name": "HSV table input selection",
+      "group": "scripting",
+      "value": "nonnil v/value selects HSV before HSL/gray/index; separate h/s/v/a or hue/saturation/value/alpha; H/S/V number conversion failure0; alpha default255 else signed32 floor integer conversion",
+      "source": "Color_new 0x3c54a0 -> fromHsv 0x16a5e0, lua_tonumberx 0x53e9c0, lua_tointegerx 0x53eab0; ev_c08adf560f02e59509fdeb828fed87ba653040346e5ef2927c721671ec56a5cf; assembly ev_757551102c7418e23bae1939870db61f9eaaf4e2b6e7ead130e320d086eec8fc; exact represented HSV remains a limit in MECHANICS.md"
+    },
+    {
+      "name": "HSV setter numeric conversion",
+      "group": "scripting",
+      "value": "double numeric conversion; failure zero; preserve alpha",
+      "source": "Color_set_hsvHue 0x3c5fa0, Color_set_hsvSaturation 0x3c6090, Color_set_hsvValue 0x3c6180 -> lua_tonumberx 0x53e9c0 -> luaV_tonumber_ 0x554760; ev_99abdfaf811fefb1188011a0696b36a6eb50c073d6675968e520061ce17c4b90; evidence/hsv_setter_conversion.json"
+    },
+    {
+      "name": "Lua Point constructor coordinate conversion",
+      "group": "scripting",
+      "value": "Use named x/y together if x is nonnil, else array [1]/[2]; scalar arguments otherwise. Each coordinate signed32(I(v)), with I numeric-string conversion, floor mode for floats, invalid conversion zero.",
+      "source": "Point_new helper 0x3e48f0; wrapper 0x3e4860; lua_tointegerx 0x53eab0; luaV_tointeger 0x554930; ev_4a7b57dcb2ad55d762e71446feb1021904ee30deaf17d54db76bdf09e9c348c6; ev_5b860db18b5b04de3290348055e5c8ab538a4dff3965cf4529e3f334c7e396e7; completed fallback pseudocode plus assembly, Ghidra unavailable"
+    },
+    {
+      "name": "Lua Size constructor dimension conversion",
+      "group": "scripting",
+      "value": "First nonnil width selects width/height, else w selects w/h, else array1/2; scalar arguments otherwise. Each dimension signed32(I(v)); floor numeric conversion, failure zero.",
+      "source": "Size_new helper 0x3ef330; wrapper 0x3ef2a0; lua_tointegerx 0x53eab0; luaV_tointeger 0x554930; ev_3a75063906a1e7dbdff274872f231897f27cd5d858e3455f09a908c7212caa90; assembly ev_95d0a5ace6f74dde9f2ccba68aa9849ee9d3a0c53f60c50384b4b2833ea206c0; completed fallback reads, Ghidra unavailable"
+    },
+    {
+      "name": "Lua Rectangle constructor field selection and conversion",
+      "group": "scripting",
+      "value": "x nonnil selects named x/y and width/height if width nonnil, else w/h; otherwise array1/2/3/4. Each field signed32(I(v)), floor numeric conversion, failure zero; negative dimensions preserved.",
+      "source": "Rectangle_new helper 0x3e9ea0, wrapper0x3e9e10; lua_tointegerx0x53eab0; luaV_tointeger0x554930; ev_6b3d47bb493b09ced45c30fe34ad1cb2acb08902a8a00ac9daa3f703bd241dc6; evidence/rectangle_constructor.asm; completed fallback pseudocode, Ghidra unavailable"
+    },
+    {
+      "name": "Lua Rectangle canonical field assignment",
+      "group": "scripting",
+      "value": "Every x/y/width/height write stores signed32(I(v)); I is floor-mode signed64 numeric conversion with failure zero; preserve negative dimensions",
+      "source": "Rectangle setters 0x3ea6d0/0x3ea740/0x3ea7b0/0x3ea820 -> lua_tointegerx 0x53eab0 -> luaV_tointeger 0x554930; evidence/rectangle_setters.json; completed fallback pseudocode and assembly; limits in MECHANICS.md"
+    },
+    {
+      "name": "Lua Size assignment conversion",
+      "group": "scripting",
+      "value": "signed32(I(v)); I floors numeric floats, failure zero; w/h alias width/height",
+      "source": "Size_set_width 0x3efb20, Size_set_height 0x3efb90, lua_tointegerx 0x53eab0, luaV_tointeger 0x554930; ev_8f5d05eca6f0728fe79112fa6a6c7e973011541057d3c7ca7105c13a20dd9437; ev_92410839d97cbca6dd1bbfb27f6d0e2048be2106cc23f4e7658bb1163493dc96"
+    },
+    {
+      "name": "Lua Point value equality",
+      "group": "scripting",
+      "value": "Two Points compare equal iff both current stored signed32 x and y are equal; independent copies can compare equal",
+      "source": "Point_eq 0x3e4a40; Ghidra pseudocode ev_5d5cd5e769f26ecb884a1edb1e45417cb9ccd965dc3b668b18cd84a82f09c308 is truncated by an incorrect noreturn annotation; full assembly ev_c664b713e17b91e8917a83eb4011903c71b8f86d1dff7eee718142c4f2355285 establishes the comparison; evidence/point_equality.json"
+    },
+    {
+      "name": "Lua Point assignment conversion",
+      "group": "scripting",
+      "value": "Every x/y write stores signed32(I(v)); I floors numeric floats and parses numeric strings; failed conversion zero; no canvas clamp",
+      "source": "Point_set_x 0x3e5050; Point_set_y 0x3e50c0; lua_tointegerx 0x53eab0; luaV_tointeger 0x554930; evidence/point_setters.json and .asm; fallback pseudocode, Ghidra timeout disclosed in MECHANICS.md"
+    },
+    {
+      "name": "Lua Size value equality",
+      "group": "scripting",
+      "value": "Both current stored signed32 width and height must match exactly; independent copies can compare equal",
+      "source": "Size_eq 0x3ef470; Ghidra ev_089460dba97ff223322653c897d2f7950940b4717f48d4543a0590d815b72506 truncated by incorrect noreturn; complete assembly ev_801cc6d95ef7d750e8547673a9d04b16b90d81c99d7caadde5ebf99903972364; evidence/geometry_equality.json"
+    },
+    {
+      "name": "Lua Rectangle value equality",
+      "group": "scripting",
+      "value": "All four current stored signed32 x/y/width/height must match exactly, including empty rectangles; no normalization",
+      "source": "Rectangle_eq 0x3ea110; Ghidra ev_a946470746f451872841dc5714e31fa0090061d2fec3653360cea251463fa9c1 truncated by incorrect noreturn; complete assembly ev_5450cf5239ac096971fd69d43bb06a75a634672e31083e1e23a6d134ef977567; evidence/geometry_equality.json"
+    }
+  ]
+}

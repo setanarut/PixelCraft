@@ -1,0 +1,25 @@
+{
+  "name": "pixelcraft-starter",
+  "displayName": "PixelCraft Starter",
+  "version": "1.0.0",
+  "contributes": {
+    "themes": [
+      {
+        "id": "midnight",
+        "path": "theme.json"
+      }
+    ],
+    "palettes": [
+      {
+        "id": "starter",
+        "path": "palette.json"
+      }
+    ],
+    "shortcuts": [
+      {
+        "id": "drawing",
+        "path": "shortcuts.json"
+      }
+    ]
+  }
+}

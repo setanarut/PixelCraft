@@ -1,0 +1,1809 @@
+//! Shared validated commands, document inspection and export orchestration.
+use crate::{atlas::*, model::*, productivity::*, workflows::SheetOptions};
+pub use pixelcraft_core::*;
+mod automation_paint;
+mod batch;
+pub use pixelcraft_core::formats::encode_editor_sequence;
+pub use pixelcraft_core::storage::{
+    EditorOutputPlan, PreparedExport, write_editor_file, write_editor_file_authorized,
+};
+use pixelcraft_core::storage::{
+    check_sequence_outputs, file_io, prepare_output, prepare_output_under,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    hash::{Hash, Hasher},
+    io::Write,
+    path::{Path, PathBuf},
+};
+pub fn document_revision(d: &Document) -> String {
+    struct HashWriter(std::collections::hash_map::DefaultHasher);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut metadata = d.clone();
+    let empty = Pixels::from(Vec::new());
+    let mut cached = std::collections::HashMap::new();
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut add_pixels = |slot: &mut Pixels| {
+        let digest = cached
+            .entry((slot.backing_id(), slot.len()))
+            .or_insert_with(|| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                slot.len().hash(&mut h);
+                slot.visit_nonclear(|index, pixel| {
+                    index.hash(&mut h);
+                    pixel.hash(&mut h);
+                });
+                h.finish()
+            });
+        digest.hash(&mut hash);
+        *slot = empty.clone();
+    };
+    for layer in &mut metadata.layers {
+        for cel in &mut layer.cels {
+            add_pixels(cel);
+        }
+    }
+    for reference in &mut metadata.references {
+        add_pixels(&mut reference.pixels);
+    }
+    for tileset in &mut metadata.tilesets {
+        for tile in &mut tileset.tiles {
+            add_pixels(tile);
+        }
+    }
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, HashWriter(hash));
+    serde_json::to_writer(&mut writer, &metadata).expect("Hash writer accepts all bytes");
+    let writer = writer.into_inner().ok().expect("Hash writer cannot fail");
+    format!("{:016x}", writer.0.finish())
+}
+pub fn inspect(d: &Document) -> Value {
+    let mut result = inspect_revision(d, &document_revision(d));
+    if let Some(info) = result.as_object_mut() {
+        info.remove("document_id");
+        info.remove("capabilities");
+        if let Some(layers) = info["layers"].as_array_mut() {
+            for layer in layers {
+                if let Some(layer) = layer.as_object_mut() {
+                    layer.remove("id");
+                }
+            }
+        }
+    }
+    result
+}
+pub fn inspect_revision(d: &Document, revision: &str) -> Value {
+    let layers: Vec<_> = d.layers.iter().enumerate().map(|(i, layer)| {
+        json!({"index":i,"id":layer.editor_id.to_string(),"name":layer.name,"locked":layer.locked,
+            "group":layer.group,"visible":layer.visible,"parent":layer.parent,"background":layer.background,
+            "opacity":layer.opacity,"blend":layer.blend})
+    }).collect();
+    let mut info = json!({"revision":revision,"document_id":d.editor_id.to_string(),
+        "capabilities":{"stable_targets":true,"command_preview":1},
+        "width":d.width,"height":d.height,"frames":d.durations,"layers":layers,
+        "tags":d.tags,"slices":d.slices,"palette":d.palette,"references":d.references.iter()
+            .map(|r|json!({"name":r.name,"x":r.x,"y":r.y,"scale":r.scale,"opacity":r.opacity}))
+            .collect::<Vec<_>>()});
+    if d.has_frame_names() {
+        info["frame_names"] = json!(
+            (0..d.durations.len())
+                .map(|f| d.frame_name(f))
+                .collect::<Vec<_>>()
+        );
+    }
+    info
+}
+pub fn inspect_cel_page(doc: &Document, args: &Value) -> Result<Value, String> {
+    let layer = resolve_layer(doc, args)?;
+    let offset = args
+        .get("frame")
+        .map(|_| number(args, "frame"))
+        .transpose()?
+        .unwrap_or(0);
+    let count = args
+        .get("count")
+        .map(|_| number(args, "count"))
+        .transpose()?
+        .unwrap_or(100);
+    if offset >= doc.durations.len() || !(1..=512).contains(&count) {
+        return Err("Choose a valid start frame and 1–512 cel targets".into());
+    }
+    let entry = &doc.layers[layer];
+    Ok(
+        json!({"document_id":doc.editor_id.to_string(),"layer_id":entry.editor_id.to_string(),
+        "cels":entry.cel_meta.iter().enumerate().skip(offset).take(count).map(|(frame, cel)| {
+            json!({"frame":frame,"id":cel.editor_id.to_string(),"artwork_link":cel.artwork_link})
+        }).collect::<Vec<_>>() }),
+    )
+}
+
+pub fn verify_document_target(d: &Document, args: &Value) -> Result<(), String> {
+    if let Some(id) = args.get("document_id")
+        && id.as_str() != Some(&d.editor_id.to_string())
+    {
+        return Err("The requested document is no longer active. Inspect it again.".into());
+    }
+    Ok(())
+}
+
+fn resolve_layer(doc: &Document, args: &Value) -> Result<usize, String> {
+    if let Some(id) = args.get("layer_id") {
+        return doc
+            .layers
+            .iter()
+            .position(|l| id.as_str() == Some(&l.editor_id.to_string()))
+            .ok_or_else(|| "Target layer no longer exists. Inspect the sprite again.".into());
+    }
+    number(args, "layer").and_then(|layer| {
+        (layer < doc.layers.len())
+            .then_some(layer)
+            .ok_or_else(|| "Invalid layer".into())
+    })
+}
+
+fn command_parent(doc: &Document, args: &Value) -> Result<Option<Option<usize>>, String> {
+    let (parent, id) = (args.get("parent"), args.get("parent_id"));
+    let parent = match (parent, id) {
+        (None, None) => return Ok(None),
+        (Some(Value::Null), None) => return Ok(Some(None)),
+        (Some(_), Some(_)) => return Err("Supply either parent or parent_id".into()),
+        (Some(_), None) => number(args, "parent")?,
+        (None, Some(id)) => doc
+            .layers
+            .iter()
+            .position(|layer| id.as_str() == Some(&layer.editor_id.to_string()))
+            .ok_or("Parent layer no longer exists")?,
+    };
+    if !doc.layers.get(parent).is_some_and(|layer| layer.group) {
+        return Err("Parent must be a group layer".into());
+    }
+    Ok(Some(Some(parent)))
+}
+
+fn resolve_cel(doc: &Document, args: &Value) -> Result<(usize, usize), String> {
+    let layer = resolve_layer(doc, args)?;
+    if let Some(id) = args.get("cel_id") {
+        let frame = doc.layers[layer]
+            .cel_meta
+            .iter()
+            .position(|meta| id.as_str() == Some(&meta.editor_id.to_string()))
+            .ok_or("Target cel no longer exists. Inspect the sprite again.")?;
+        return Ok((layer, frame));
+    }
+    let frame = number(args, "frame")?;
+    if frame >= doc.durations.len() {
+        return Err("Invalid frame".into());
+    }
+    Ok((layer, frame))
+}
+
+pub fn preview_commands(
+    doc: &Document,
+    frame: usize,
+    args: &Value,
+    revision: &str,
+    deadline: Option<std::time::Instant>,
+) -> Result<Value, String> {
+    if args["revision"] != revision {
+        return Err("Stale revision; inspect the sprite again".into());
+    }
+    let prospective = apply_command_batch_until(doc, args, deadline)?;
+    let prospective_frame = frame.min(prospective.durations.len() - 1);
+    let mut result = render_preview(&prospective, prospective_frame, args, revision, 4_194_304)?;
+    result["changed_cels"] = changed_cel_bounds(doc, &prospective);
+    result["visual_change"] = json!(!prospective.same_frame_pixels(doc, prospective_frame));
+    result["preview"] = json!(true);
+    Ok(result)
+}
+
+pub fn apply_edits(d: &Document, v: &Value) -> Result<Document, String> {
+    if v["revision"].as_str() != Some(&document_revision(d)) {
+        return Err("Stale revision; inspect the document again".into());
+    }
+    apply_pixel_batch(d, v)
+}
+pub fn apply_pixel_batch(d: &Document, v: &Value) -> Result<Document, String> {
+    verify_document_target(d, v)?;
+    let edits = v["edits"].as_array().ok_or("Expected edits array")?;
+    if edits.len() > 1_000_000 {
+        return Err("Too many edits".into());
+    }
+    let mut out = d.clone();
+    for e in edits {
+        let (l, f) = resolve_cel(&out, e)?;
+        let x = e["x"]
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or("Invalid x")?;
+        let y = e["y"]
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or("Invalid y")?;
+        if l >= d.layers.len()
+            || f >= d.durations.len()
+            || !d.editable(l)
+            || d.layers[l].tileset.is_some()
+        {
+            return Err("Choose an unlocked image layer and valid frame".into());
+        }
+        let i = d.index(x, y).ok_or("Pixel outside canvas")?;
+        let color: Pixel = serde_json::from_value(e["color"].clone())
+            .map_err(|_| "Color must contain four RGBA bytes")?;
+        out.set_pixel(l, f, i, color);
+    }
+    out.validate()?;
+    Ok(out)
+}
+/// Apply a complete assistant transaction to a private copy; failures never mutate the source.
+pub fn apply_commands(d: &Document, v: &Value) -> Result<Document, String> {
+    if v["revision"].as_str() != Some(&document_revision(d)) {
+        return Err("Stale revision; inspect the document again".into());
+    }
+    apply_command_batch(d, v)
+}
+
+pub fn apply_command_batch(d: &Document, v: &Value) -> Result<Document, String> {
+    apply_command_batch_until(d, v, None)
+}
+
+pub fn apply_command_batch_until(
+    d: &Document,
+    v: &Value,
+    deadline: Option<std::time::Instant>,
+) -> Result<Document, String> {
+    verify_document_target(d, v)?;
+    let commands = v["commands"].as_array().ok_or("Expected commands array")?;
+    if commands.len() > 1024 {
+        return Err("Too many commands".into());
+    }
+    let mut out = d.clone();
+    let mut paint_budget = 4_000_000usize;
+    for c in commands {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err("Live request expired; no changes applied".into());
+        }
+        let layer = || resolve_layer(&out, c);
+        let frame = || {
+            if c.get("cel_id").is_some() {
+                return resolve_cel(&out, c).map(|(_, frame)| frame);
+            }
+            let frame = number(c, "frame")?;
+            if frame >= out.durations.len() {
+                return Err("Invalid frame".into());
+            }
+            Ok(frame)
+        };
+        match c["op"].as_str().ok_or("Missing command op")? {
+            "convert-rgb" => {
+                let tile_frame = if c.get("frame").is_some() || c.get("cel_id").is_some() {
+                    frame()?
+                } else {
+                    0
+                };
+                out = out.rgba_conversion_with_tile_frame_until(tile_frame, || {
+                    deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                })?;
+            }
+            "convert-grayscale" => {
+                let name = c
+                    .get("method")
+                    .map(|value| value.as_str().ok_or("Unsupported grayscale method"))
+                    .transpose()?
+                    .unwrap_or("luma");
+                let method = GrayscaleMethod::parse(name)?;
+                let tile_frame = if c.get("frame").is_some() || c.get("cel_id").is_some() {
+                    frame()?
+                } else {
+                    0
+                };
+                out = out.grayscale_conversion_with_tile_frame_until(method, tile_frame, || {
+                    deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                })?;
+            }
+            "convert-indexed" => {
+                let transparent = c
+                    .get("transparent")
+                    .map(|_| number(c, "transparent"))
+                    .transpose()?
+                    .unwrap_or(out.transparent_index);
+                let mode = match c
+                    .get("dithering")
+                    .map(|value| value.as_str().ok_or("Unsupported indexed dithering"))
+                    .transpose()?
+                    .unwrap_or("none")
+                {
+                    "none" => IndexedDithering::None,
+                    "floyd-steinberg" | "error-diffusion" => {
+                        let factor = c
+                            .get("factor")
+                            .map(|value| value.as_f64().ok_or("Invalid indexed diffusion strength"))
+                            .transpose()?
+                            .unwrap_or(1.);
+                        IndexedDithering::FloydSteinbergWithFactor(factor)
+                    }
+                    _ => return Err("Unsupported indexed dithering".into()),
+                };
+                let palette = c
+                    .get("palette")
+                    .map(|value| serde_json::from_value::<Vec<Pixel>>(value.clone()))
+                    .transpose()
+                    .map_err(|_| "Invalid indexed palette")?;
+                let fit = crate::model::IndexedFit::parse(
+                    c.get("fit_criteria")
+                        .map(|v| v.as_str().ok_or("Unsupported indexed color-fit criterion"))
+                        .transpose()?
+                        .unwrap_or("default"),
+                )?;
+                out =
+                    out.indexed_conversion_with_fit_until(palette, transparent, mode, fit, || {
+                        deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                    })?;
+            }
+            op @ ("add-layer" | "add-group") => {
+                let parent = command_parent(&out, c)?.flatten();
+                let n = out.layers.len();
+                if op == "add-group" {
+                    out.add_group(c["name"].as_str().unwrap_or("Group"))?;
+                } else {
+                    out.add_layer();
+                    if n == out.layers.len() {
+                        return Err("Layer limit reached".into());
+                    }
+                    if let Some(name) = c["name"].as_str() {
+                        out.layers[n].name = name.into();
+                    }
+                }
+                out.layers[n].parent = parent;
+            }
+            "remove-layer" => {
+                let l = layer()?;
+                if out.layers.len() == 1 {
+                    return Err("Cannot remove last layer".into());
+                }
+                if !out.layer_unlocked(l) {
+                    return Err("Layer is locked".into());
+                }
+                out.remove_layer(l);
+            }
+            "set-layer" => {
+                let l = layer()?;
+                let parent = command_parent(&out, c)?;
+                let target = &mut out.layers[l];
+                if let Some(parent) = parent {
+                    if target.background && parent.is_some() {
+                        return Err("A background layer must stay at the root".into());
+                    }
+                    target.parent = parent;
+                }
+                if let Some(blend) = c.get("blend") {
+                    target.blend =
+                        serde_json::from_value(blend.clone()).map_err(|_| "Invalid blend mode")?;
+                }
+                if let Some(n) = c["name"].as_str() {
+                    target.name = n.into();
+                }
+                if let Some(b) = c["visible"].as_bool() {
+                    target.visible = b;
+                }
+                if let Some(b) = c["locked"].as_bool() {
+                    target.locked = b;
+                }
+                if let Some(exclude) = c["exclude_from_onion"].as_bool() {
+                    target.exclude_from_onion = exclude;
+                }
+                if let Some(link_duplicates) = c["link_duplicates"].as_bool() {
+                    target.link_duplicates = link_duplicates;
+                }
+                if let Some(a) = c.get("opacity") {
+                    target.opacity =
+                        serde_json::from_value(a.clone()).map_err(|_| "Invalid opacity")?;
+                }
+            }
+            "edit-tile-pixel" => {
+                let color =
+                    serde_json::from_value(c["color"].clone()).map_err(|_| "Invalid RGBA color")?;
+                let mode = if let Some(value) = c.get("variant_mode") {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| "Invalid tile variant mode")?
+                } else if c["variant"].as_bool().unwrap_or(false) {
+                    crate::model::TilePixelEdit::ReuseVariant
+                } else {
+                    crate::model::TilePixelEdit::Shared
+                };
+                out.paint_tile_pixel(
+                    layer()?,
+                    frame()?,
+                    (number(c, "x")?, number(c, "y")?),
+                    (number(c, "pixel_x")?, number(c, "pixel_y")?),
+                    color,
+                    mode,
+                )?;
+            }
+            "set-slice" => {
+                let mut slice: SpriteSlice =
+                    serde_json::from_value(c["slice"].clone()).map_err(|_| "Invalid slice")?;
+                if let Some(existing) = out
+                    .slices
+                    .iter_mut()
+                    .find(|existing| existing.name == slice.name)
+                {
+                    slice.editor_id = existing.editor_id;
+                    *existing = slice;
+                } else {
+                    out.slices.push(slice);
+                }
+            }
+            "set-cel-keyframe" => {
+                let keyframe = serde_json::from_value(c["keyframe"].clone())
+                    .map_err(|_| "Invalid keyframe")?;
+                out.set_cel_keyframe(layer()?, frame()?, keyframe)?;
+            }
+            "set-adjustment" => {
+                let adjustment = serde_json::from_value(c["adjustment"].clone())
+                    .map_err(|_| "Invalid adjustment parameters")?;
+                out.set_adjustment(layer()?, adjustment)?;
+            }
+            "set-layer-mask" => {
+                let layer = layer()?;
+                let mask = if let Some(region) = c.get("region") {
+                    let (x, y) = (number(region, "x")?, number(region, "y")?);
+                    let (w, h) = (number(region, "width")?, number(region, "height")?);
+                    if w == 0
+                        || h == 0
+                        || x.saturating_add(w) > out.width
+                        || y.saturating_add(h) > out.height
+                    {
+                        return Err("Layer mask must be within the canvas".into());
+                    }
+                    paint_budget = paint_budget
+                        .checked_sub(w * h)
+                        .ok_or("Paint batch exceeds its work limit")?;
+                    let mut mask = Pixels::empty(out.width * out.height);
+                    for row in y..y + h {
+                        for col in x..x + w {
+                            mask.set(row * out.width + col, [0, 0, 0, 255]);
+                        }
+                    }
+                    Some(mask)
+                } else {
+                    None
+                };
+                out.set_layer_mask(layer, mask)?;
+            }
+            "move-layer" => {
+                let l = layer()?;
+                let to = number(c, "to")?;
+                if to >= out.layers.len() {
+                    return Err("Invalid destination layer".into());
+                }
+                if l < to {
+                    for i in l..to {
+                        out.swap_layers(i, i + 1);
+                    }
+                } else {
+                    for i in (to..l).rev() {
+                        out.swap_layers(i, i + 1);
+                    }
+                }
+            }
+            "add-frame" => {
+                let f = frame()?;
+                let n = out.durations.len();
+                if n >= 65535 {
+                    return Err("Frame limit reached".into());
+                }
+                out.add_frame(f, c["duplicate"].as_bool().unwrap_or(false));
+                if out.durations.len() == n {
+                    return Err("Frame limit reached".into());
+                }
+            }
+            "remove-frame" => {
+                let f = frame()?;
+                if out.durations.len() == 1 {
+                    return Err("Cannot remove last frame".into());
+                }
+                out.remove_frame(f);
+            }
+            op @ ("move-cel-range"
+            | "duplicate-cel-range"
+            | "clear-cel-range"
+            | "set-range-duration"
+            | "link-cel-range"
+            | "unlink-cel-range") => {
+                let range = serde_json::from_value::<CelRange>(c["range"].clone())
+                    .map_err(|_| "Invalid cel range")?;
+                match op {
+                    "clear-cel-range" => out.clear_cel_range(range)?,
+                    "set-range-duration" => out.set_range_duration(
+                        range,
+                        u16::try_from(number(c, "duration")?).map_err(|_| "Invalid duration")?,
+                    )?,
+                    "link-cel-range" | "unlink-cel-range" => {
+                        out.set_range_linked(range, op == "link-cel-range")?
+                    }
+                    _ => out.move_cel_range(
+                        range,
+                        number(c, "to_layer")?,
+                        number(c, "to_frame")?,
+                        op == "duplicate-cel-range",
+                    )?,
+                }
+            }
+            "link-cel" => out.link_cel(layer()?, frame()?, number(c, "source_frame")?)?,
+            "unlink-cel" => out.unlink_cel(layer()?, frame()?)?,
+            "set-frame" => {
+                let f = frame()?;
+                if c.get("duration").is_none() && c.get("name").is_none() {
+                    return Err("Supply a frame name or duration".into());
+                }
+                if c.get("duration").is_some() {
+                    let duration = number(c, "duration")?;
+                    if !(1..=65535).contains(&duration) {
+                        return Err("Duration must be 1–65535 ms".into());
+                    }
+                    out.durations[f] = duration as u16;
+                }
+                if let Some(name) = c.get("name") {
+                    out.set_frame_name(f, name.as_str().ok_or("Expected a frame name")?)?;
+                }
+            }
+            "set-tag" | "add-tag" => {
+                let mut tag: FrameTag =
+                    serde_json::from_value(c["tag"].clone()).map_err(|e| e.to_string())?;
+                if c["op"] == "add-tag" {
+                    out.tags.push(tag);
+                } else {
+                    let i = number(c, "index")?;
+                    let current = out.tags.get_mut(i).ok_or("Invalid tag")?;
+                    tag.editor_id = current.editor_id;
+                    *current = tag;
+                }
+            }
+            "remove-tag" => {
+                let i = number(c, "index")?;
+                if !out.remove_tag(i) {
+                    return Err("Invalid tag".into());
+                }
+            }
+            op @ ("blit" | "stroke" | "clear-region" | "copy-region" | "move-region"
+            | "recolor-region" | "polygon") => {
+                let (layer, frame) = (layer()?, frame()?);
+                crate::automation_paint::paint(
+                    &mut out,
+                    layer,
+                    frame,
+                    op,
+                    c,
+                    &mut paint_budget,
+                    &|| deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline),
+                )?;
+            }
+            op @ ("fill" | "outline" | "shadow") => {
+                let (layer, frame) = (layer()?, frame()?);
+                raster_effect(&mut out, layer, frame, op, c, &mut paint_budget)?;
+            }
+            "shape" => {
+                let l = layer()?;
+                let f = frame()?;
+                if !out.editable(l) || out.layers[l].tileset.is_some() {
+                    return Err("Choose an unlocked image layer".into());
+                }
+                let coord = |k: &str| -> Result<i32, String> {
+                    let n = number(c, k)?;
+                    let max = if k.starts_with('x') {
+                        out.width
+                    } else {
+                        out.height
+                    };
+                    if n >= max {
+                        return Err("Shape outside canvas".into());
+                    }
+                    Ok(n as i32)
+                };
+                let a = (coord("x")?, coord("y")?);
+                let b = (coord("x2")?, coord("y2")?);
+                if deadline.is_some() {
+                    let width = a.0.abs_diff(b.0) as usize + 1;
+                    let height = a.1.abs_diff(b.1) as usize + 1;
+                    let cost = if c["kind"] == "line" {
+                        width.max(height)
+                    } else {
+                        width * height
+                    };
+                    paint_budget = paint_budget
+                        .checked_sub(cost)
+                        .ok_or("Paint batch exceeds its work limit")?;
+                }
+                let color: Pixel =
+                    serde_json::from_value(c["color"].clone()).map_err(|_| "Invalid RGBA color")?;
+                let filled = c["filled"].as_bool().unwrap_or(false);
+                match c["kind"].as_str().unwrap_or("rectangle") {
+                    "line" => out.line(l, f, a, b, color, 1),
+                    "ellipse" => out.ellipse(l, f, a, b, color, filled, 1),
+                    "rectangle" => {
+                        for y in a.1.min(b.1)..=a.1.max(b.1) {
+                            for x in a.0.min(b.0)..=a.0.max(b.0) {
+                                if filled || x == a.0 || x == b.0 || y == a.1 || y == b.1 {
+                                    let i = out.index(x, y).unwrap();
+                                    out.set_pixel(l, f, i, color);
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err("Unknown shape".into()),
+                }
+            }
+            _ => return Err("Unknown document command".into()),
+        }
+        out.validate()?;
+    }
+    Ok(out)
+}
+
+fn raster_effect(
+    doc: &mut Document,
+    layer: usize,
+    frame: usize,
+    op: &str,
+    args: &Value,
+    budget: &mut usize,
+) -> Result<(), String> {
+    if !doc.editable(layer)
+        || doc.layers[layer].tileset.is_some()
+        || doc.layers[layer].adjustment.is_some()
+    {
+        return Err("Choose an unlocked image layer".into());
+    }
+    let color: Pixel =
+        serde_json::from_value(args["color"].clone()).map_err(|_| "Invalid RGBA color")?;
+    let area = doc.width * doc.height;
+    // Indexed writes consult the palette. Linked writes also visit related
+    // frame placements. Account for both before allocating full-canvas buffers.
+    let linked_frames = if doc.layers[layer].cel_meta[frame].artwork_link.is_some() {
+        doc.durations.len()
+    } else {
+        1
+    };
+    let palette_cost = if doc.color_mode == ColorMode::Indexed {
+        doc.palette_for(frame).len().div_ceil(32)
+    } else {
+        1
+    };
+    *budget = budget
+        .checked_sub(
+            area.saturating_mul(linked_frames)
+                .saturating_mul(palette_cost),
+        )
+        .ok_or("Paint batch exceeds its work limit")?;
+    match op {
+        "fill" => {
+            let (x, y) = (number(args, "x")?, number(args, "y")?);
+            if x >= doc.width || y >= doc.height {
+                return Err("Fill seed outside canvas".into());
+            }
+            let tolerance = args
+                .get("tolerance")
+                .map(u8::deserialize)
+                .transpose()
+                .map_err(|_| "Tolerance must be 0–255")?
+                .unwrap_or(0);
+            let contiguous = args
+                .get("contiguous")
+                .map(bool::deserialize)
+                .transpose()
+                .map_err(|_| "Contiguous must be true or false")?
+                .unwrap_or(true);
+            let hits = matching(
+                &doc.layer_pixels(layer, frame),
+                doc.width,
+                doc.height,
+                (x as i32, y as i32),
+                tolerance,
+                contiguous,
+                doc.wraparound,
+            );
+            let color = doc.snapped_color(frame, color);
+            for (index, hit) in hits.into_iter().enumerate() {
+                if hit {
+                    doc.set_pixel(layer, frame, index, color);
+                }
+            }
+            Ok(())
+        }
+        "outline" => {
+            let corners = args
+                .get("corners")
+                .map(bool::deserialize)
+                .transpose()
+                .map_err(|_| "Corners must be true or false")?
+                .unwrap_or(false);
+            workflows::spatial_outline(doc, layer, frame, &vec![true; area], color, corners)
+        }
+        "shadow" => {
+            let [x, y] = args
+                .get("offset")
+                .map(<[i32; 2]>::deserialize)
+                .transpose()
+                .map_err(|_| "Offset must contain two signed integers")?
+                .unwrap_or([1, 1]);
+            if x.unsigned_abs() > MAX_DIMENSION as u32 || y.unsigned_abs() > MAX_DIMENSION as u32 {
+                return Err("Shadow offset exceeds canvas limits".into());
+            }
+            workflows::spatial_effect(doc, layer, frame, &vec![true; area], color, Some((x, y)))
+        }
+        _ => unreachable!("Only supported raster effects are dispatched"),
+    }
+}
+
+pub fn new_canvas(args: &Value) -> Result<Document, String> {
+    let (w, h) = (number(args, "width")?, number(args, "height")?);
+    if w == 0
+        || h == 0
+        || w > MAX_DIMENSION
+        || h > MAX_DIMENSION
+        || w.saturating_mul(h) > MAX_PIXELS
+    {
+        return Err("Invalid canvas dimensions".into());
+    }
+    let mut doc = Document::new(w, h);
+    if let Some(background) = args.get("background") {
+        let color: Pixel = serde_json::from_value(background.clone())
+            .map_err(|_| "Background must contain four RGBA bytes")?;
+        let layer = &mut doc.layers[0];
+        layer.background = color[3] == 255;
+        layer.name = "Background".into();
+        if color != CLEAR {
+            layer.cels[0] = vec![color; w * h].into();
+        }
+    }
+    Ok(doc)
+}
+
+fn number(v: &Value, key: &str) -> Result<usize, String> {
+    v[key]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| format!("Expected nonnegative integer: {key}"))
+}
+#[doc(hidden)]
+pub fn path(v: &Value, key: &str) -> Result<PathBuf, String> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("Missing path: {key}"))
+}
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct SheetExportOptions {
+    #[serde(flatten)]
+    sheet: SheetOptions,
+    split_slices: bool,
+    slice: Option<String>,
+    extrude: usize,
+}
+
+fn options<T: serde::de::DeserializeOwned + Default>(v: &Value) -> Result<T, String> {
+    if v.is_null() {
+        Ok(T::default())
+    } else {
+        serde_json::from_value(v.clone()).map_err(|e| e.to_string())
+    }
+}
+pub fn operation(op: &str, v: &Value) -> Result<Value, String> {
+    file_operation(op, v)
+}
+
+fn write_operation_file<T>(
+    out: &Path,
+    encode: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    encode(out)
+}
+
+#[doc(hidden)]
+pub fn file_operation(op: &str, v: &Value) -> Result<Value, String> {
+    file_operation_mode(op, v, false)
+}
+
+fn file_operation_mode(op: &str, v: &Value, preview: bool) -> Result<Value, String> {
+    let plan =
+        |out: &Path, paths: Vec<PathBuf>, directory| batch::preview_paths(out, paths, directory);
+    let argument_path = |key| path(v, key);
+    let check_input = |_: &Path| Ok(());
+    let input_path = |key| argument_path(key);
+    let input_paths = |_: bool| {
+        v["inputs"]
+            .as_array()
+            .ok_or("Expected inputs array")?
+            .iter()
+            .map(|p| {
+                let p = p.as_str().ok_or("Input must be a path")?;
+                Ok::<_, String>(p.into())
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let save =
+        |out: &Path, d: &Document| write_operation_file(out, |target| formats::save(target, d));
+    match op {
+        "batch" => batch::execute(v),
+        "create" => {
+            let d = new_canvas(v)?;
+            let output = argument_path("output")?;
+            if output.exists() {
+                return Err("Output already exists".into());
+            }
+            save(&output, &d)?;
+            Ok(inspect(&d))
+        }
+        "atlas" => {
+            let mut docs = vec![];
+            let paths = input_paths(true)?;
+            for p in expand_atlas_inputs_with_path_check(&paths, |_| Ok(()))? {
+                docs.push((
+                    p.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    formats::load_with_path_check(&p, &check_input)?,
+                ));
+            }
+            let out = argument_path("output")?;
+            let options = options::<AtlasOptions>(&v["options"])?;
+            if preview {
+                let mut destinations = vec![out.clone()];
+                if options.metadata != AtlasMetadata::None {
+                    destinations.push(out.with_extension("json"));
+                }
+                return plan(&out, destinations, false);
+            }
+            export_atlas(&out, &docs, &options)?;
+            Ok(json!({"output":out}))
+        }
+        "import-sequence" => {
+            let paths = input_paths(false)?;
+            let d = interchange::load_sequence(&paths)?;
+            save(&argument_path("output")?, &d)?;
+            Ok(inspect(&d))
+        }
+        "import-grid" => {
+            let source = GridSource::read(&input_path("input")?)?;
+            let d = source.import(&options::<GridImportOptions>(&v["options"])?)?;
+            let out = argument_path("output")?;
+            save(&out, &d)?;
+            Ok(inspect(&d))
+        }
+        "palette-convert" => {
+            let input = input_path("input")?;
+            let output = argument_path("output")?;
+            let p = load_palette_with_extension(&input, extension(&input))?;
+            write_operation_file(&output, |target| {
+                file_io::write(target, write_palette(&p, extension(target))?)
+                    .map_err(|e| e.to_string())
+            })?;
+            Ok(json!({"colors":p.len(),"output":output}))
+        }
+        _ => {
+            let input = input_path("input")?;
+            let mut d = formats::load_with_path_check(&input, &check_input)?;
+            match op {
+                "save" | "save-as" => {
+                    let revision = document_revision(&d);
+                    if v["revision"] != revision {
+                        return Err("Stale revision; inspect the document again".into());
+                    }
+                    let output = if op == "save" {
+                        input
+                    } else {
+                        argument_path("output")?
+                    };
+                    prepare_save(&d, output, &revision, op == "save")?.write()
+                }
+                "inspect" => Ok(inspect(&d)),
+                "render" | "export" | "import" => {
+                    if op == "render" && v.get("output").is_none() {
+                        if preview {
+                            return Err("Batch render needs an output PNG path".into());
+                        }
+                        let f = if v.get("frame").is_some() {
+                            number(v, "frame")?
+                        } else {
+                            0
+                        };
+                        return render_preview(&d, f, v, &document_revision(&d), MAX_PIXELS);
+                    }
+                    let out = argument_path("output")?;
+                    if op == "render" && (v.get("region").is_some() || v.get("layers").is_some()) {
+                        if !extension(&out).eq_ignore_ascii_case("png")
+                            || v.get("format").is_some_and(|format| format != "png")
+                        {
+                            return Err(
+                                "Region or layer-filtered render output requires a PNG path".into(),
+                            );
+                        }
+                        let frame = if v.get("frame").is_some() {
+                            number(v, "frame")?
+                        } else {
+                            0
+                        };
+                        if preview {
+                            let sprite = filter_export_layers(&d, v)?;
+                            preview_geometry(&sprite, frame, v, MAX_PIXELS)?;
+                            return plan(&out, vec![out.clone()], false);
+                        }
+                        let (image, mut metadata) =
+                            preview_image(&d, frame, v, &document_revision(&d), MAX_PIXELS)?;
+                        write_operation_file(&out, |target| {
+                            file_io::write_image_as(target, &image, image::ImageFormat::Png)
+                                .map_err(|e| e.to_string())
+                        })?;
+                        metadata["output"] = json!(out);
+                        return Ok(metadata);
+                    }
+                    let kind = v["format"].as_str().unwrap_or_else(|| extension(&out));
+                    match kind {
+                        "tileset-atlas" if op == "export" => {
+                            check_tileset_atlas_path(&out)?;
+                            if preview {
+                                tileset_atlas_layout(&d, v)?;
+                                return plan(&out, vec![out.clone()], false);
+                            }
+                            let mut metadata = write_operation_file(&out, |target| {
+                                write_tileset_atlas(target, &d, v, &document_revision(&d))
+                            })?;
+                            metadata["output"] = json!(out);
+                            return Ok(metadata);
+                        }
+                        "png-sequence" => {
+                            if preview {
+                                if v.get("frame").is_some() {
+                                    return Err(
+                                        "PNG sequence export uses all timeline frames".into()
+                                    );
+                                }
+                                let sprite = filter_export_layers(&d, v)?;
+                                preview_geometry(&sprite, 0, v, MAX_PIXELS)?;
+                                if v["overwrite"] != true && file_io::metadata(&out).is_ok() {
+                                    return Err(format!(
+                                        "Output already exists: {}. Set overwrite to true to replace it.",
+                                        out.display()
+                                    ));
+                                }
+                                let paths = check_sequence_outputs(&out, &sequence_names(&d))?;
+                                return plan(&out, paths, true);
+                            }
+                            let replace = v["overwrite"] == true;
+                            return prepare_png_sequence_progress(
+                                &d,
+                                out,
+                                v,
+                                &document_revision(&d),
+                                replace,
+                                |_, _| Ok(()),
+                            )?
+                            .write();
+                        }
+                        "gif" | "fli" | "flc" => {
+                            if matches!(kind, "fli" | "flc") {
+                                if !extension(&out).eq_ignore_ascii_case(kind) {
+                                    return Err(
+                                        "FLIC export format must match the output extension".into(),
+                                    );
+                                }
+                                if v.get("frame").is_some() || v.get("region").is_some() {
+                                    return Err(
+                                        "FLIC export uses the whole canvas and all frames".into()
+                                    );
+                                }
+                            }
+                            let filtered = filter_export_layers(&d, v)?;
+                            let scale = export_scale(v)?;
+                            if preview {
+                                if matches!(kind, "fli" | "flc") {
+                                    formats::flic::dimensions(&filtered, scale, kind == "fli")?;
+                                } else {
+                                    formats::animation_dimensions(&filtered, scale)?;
+                                }
+                                return plan(&out, vec![out.clone()], false);
+                            }
+                            write_animation_export(kind, &out, &filtered, scale)?;
+                        }
+                        "sheet" => {
+                            let mut options = options::<SheetExportOptions>(&v["options"])?;
+                            workflows::SheetSpacing::new(&options.sheet, options.extrude)?;
+                            workflows::validate_sheet_dimensions(&options.sheet)?;
+                            let layers = export_layer_indices(v)?.or(options.sheet.layers.take());
+                            let sprite =
+                                workflows::filter_layers_for_export(&d, layers.as_deref())?;
+                            let frames = options.sheet.frames_for(&sprite)?;
+                            let plans = if options.split_slices || options.slice.is_some() {
+                                interchange::plan_slice_sheets(
+                                    &sprite,
+                                    &options.sheet,
+                                    options.extrude,
+                                    options.slice.as_deref(),
+                                )?
+                            } else {
+                                Vec::new()
+                            };
+                            if options.split_slices {
+                                let paths: Vec<_> =
+                                    plans.iter().map(|plan| out.join(&plan.file_name)).collect();
+                                let destinations: Vec<_> = paths
+                                    .iter()
+                                    .flat_map(|path| {
+                                        interchange::sheet_output_paths(path, &options.sheet)
+                                    })
+                                    .collect();
+                                if preview {
+                                    for (slice, path) in plans.iter().zip(&paths) {
+                                        interchange::preflight_sheet_export(
+                                            path,
+                                            &sprite,
+                                            &options.sheet,
+                                            options.extrude,
+                                            Some(slice),
+                                        )?;
+                                    }
+                                    return plan(&out, destinations, true);
+                                }
+                                file_io::create_dir_all(&out).map_err(|e| e.to_string())?;
+                                for (plan, previous) in plans.iter().zip(&paths) {
+                                    plan.export(
+                                        &out.join(&plan.file_name),
+                                        previous,
+                                        &sprite,
+                                        &options.sheet,
+                                        options.extrude,
+                                    )?;
+                                }
+                                return Ok(json!({"outputs":paths}));
+                            }
+                            if preview {
+                                if plans.is_empty()
+                                    && (options.sheet.split_grid || options.sheet.split_layers)
+                                {
+                                    workflows::split_sheet_work(
+                                        &sprite,
+                                        &options.sheet,
+                                        options.extrude,
+                                        &frames,
+                                        None,
+                                    )?;
+                                }
+                                interchange::preflight_sheet_export(
+                                    &out,
+                                    &sprite,
+                                    &options.sheet,
+                                    options.extrude,
+                                    plans.first(),
+                                )?;
+                                return plan(
+                                    &out,
+                                    interchange::sheet_output_paths(&out, &options.sheet),
+                                    false,
+                                );
+                            }
+                            let export = |target: &Path| {
+                                if let Some(slice) = plans.first() {
+                                    slice.export(
+                                        target,
+                                        &out,
+                                        &sprite,
+                                        &options.sheet,
+                                        options.extrude,
+                                    )
+                                } else {
+                                    interchange::export_sheet_extruded(
+                                        target,
+                                        &out,
+                                        &sprite,
+                                        &options.sheet,
+                                        options.extrude,
+                                    )
+                                }
+                            };
+                            export(&out)?;
+                        }
+                        "ase" | "aseprite"
+                            if op == "export" && (d.needs_baked_ase() || d.has_frame_names()) =>
+                        {
+                            if preview {
+                                return plan(&out, vec![out.clone()], false);
+                            }
+                            write_operation_file(&out, |target| {
+                                formats::export_baked_ase(target, &d)
+                            })?;
+                        }
+                        "pixel" | "ase" | "aseprite" => {
+                            if preview {
+                                return plan(&out, vec![out.clone()], false);
+                            }
+                            save(&out, &d)?;
+                        }
+                        kind if formats::raster_format(kind).is_some() => {
+                            let format = formats::raster_format(kind).unwrap();
+                            if formats::raster_format(extension(&out)) != Some(format) {
+                                return Err("Export format must match the output extension".into());
+                            }
+                            let frame = v
+                                .get("frame")
+                                .map(|_| number(v, "frame"))
+                                .transpose()?
+                                .unwrap_or(0);
+                            let custom = v.get("layers").is_some() || v.get("region").is_some();
+                            if preview || custom {
+                                let sprite = filter_export_layers(&d, v)?;
+                                let geometry = preview_geometry(&sprite, frame, v, MAX_PIXELS)?;
+                                formats::validate_raster_size(
+                                    format,
+                                    geometry.width,
+                                    geometry.height,
+                                    geometry.scale,
+                                )?;
+                                if preview {
+                                    return plan(&out, vec![out.clone()], false);
+                                }
+                                let revision = document_revision(&d);
+                                let mut metadata = write_operation_file(&out, |target| {
+                                    write_raster_region(
+                                        target, &sprite, frame, geometry, format, &revision,
+                                    )
+                                })?;
+                                metadata["output"] = json!(out);
+                                return Ok(metadata);
+                            }
+                            write_operation_file(&out, |target| {
+                                formats::export_raster_scaled(
+                                    target,
+                                    &d,
+                                    frame,
+                                    false,
+                                    export_scale(v)?,
+                                )
+                            })?;
+                        }
+                        _ => return Err("Unknown export format".into()),
+                    }
+                    Ok(json!({"output":out}))
+                }
+                "batch-tags" => {
+                    let out = argument_path("output")?;
+                    let gif = v["format"] == "gif";
+                    let options = options::<SheetOptions>(&v["options"])?;
+                    if preview {
+                        let paths = tag_export_paths(&out, &d, gif);
+                        let destinations = if gif {
+                            paths.clone()
+                        } else {
+                            paths
+                                .iter()
+                                .flat_map(|path| interchange::sheet_output_paths(path, &options))
+                                .collect()
+                        };
+                        if !gif {
+                            for (tag, path) in paths.iter().enumerate() {
+                                let options = SheetOptions {
+                                    tag: Some(tag),
+                                    frame_range: None,
+                                    ..options.clone()
+                                };
+                                interchange::preflight_sheet_export(path, &d, &options, 0, None)?;
+                            }
+                        }
+                        return plan(&out, destinations, true);
+                    }
+                    let paths = batch_tags(&out, &d, gif, &options)?;
+                    Ok(json!({"outputs":paths}))
+                }
+                "palette-export" => {
+                    let out = argument_path("output")?;
+                    if preview {
+                        write_palette(&d.palette, extension(&out))?;
+                        return plan(&out, vec![out.clone()], false);
+                    }
+                    write_operation_file(&out, |target| {
+                        file_io::write(target, write_palette(&d.palette, extension(target))?)
+                            .map_err(|e| e.to_string())
+                    })?;
+                    Ok(json!({"output":out}))
+                }
+                "palette-import" => {
+                    let p = input_path("palette")?;
+                    let palette = load_palette_with_extension(&p, extension(&p))?;
+                    d.import_palette(palette)?;
+                    save(&argument_path("output")?, &d)?;
+                    Ok(inspect(&d))
+                }
+                "edit" | "commands" => {
+                    let d = if op == "commands" {
+                        apply_commands(&d, v)?
+                    } else {
+                        apply_edits(&d, v)?
+                    };
+                    save(&argument_path("output")?, &d)?;
+                    Ok(inspect(&d))
+                }
+                _ => Err(format!("Unknown operation: {op}")),
+            }
+        }
+    }
+}
+fn extension(p: &Path) -> &str {
+    p.extension().and_then(|s| s.to_str()).unwrap_or("")
+}
+#[doc(hidden)]
+pub const OPERATIONS: &[&str] = &[
+    "batch",
+    "save",
+    "save-as",
+    "create",
+    "commands",
+    "inspect",
+    "render",
+    "edit",
+    "export",
+    "import",
+    "import-sequence",
+    "import-grid",
+    "batch-tags",
+    "atlas",
+    "palette-import",
+    "palette-export",
+    "palette-convert",
+];
+pub const CLI_HELP: &str = "PixelCraft headless tools\n  pixelcraft --cli OPERATION '{JSON arguments}'\n  pixelcraft --cli OPERATION --input FILE --output FILE [--options '{JSON}']\nOperations: batch, create, commands, inspect, render, edit, save, save-as, export, import, import-sequence, import-grid, batch-tags, atlas, palette-import, palette-export, palette-convert\nPaths: input, output; atlas and import-sequence use inputs (JSON array), palette-import uses palette.\nExport: format=png|png-sequence|tileset-atlas|bmp|ico|pcx|qoi|tga|jpeg|svg|css|gif|fli|flc|sheet|pixel|aseprite; scale is a positive integer; frame is zero-based.\nBatch takes steps: [{operation, arguments}], dry_run (optional), and overwrite (optional). Export steps are preflighted before any writes.\nTileset atlas export takes a PNG output and optional layers (zero-based array) and columns; it defaults to visible tilemap layers.\nSave takes input and revision; save-as also takes output.\nGrid options: width,height or columns,rows; offset_x,offset_y,spacing_x,spacing_y; order (row_major or column_major), include_partial, layers, skip_transparent, duration (ms, default 100).\nSheet options: scale,layout (rows/columns/horizontal/vertical/packed),width,height,columns,rows,padding,trim,tag,preset (Generic/Godot/Unity/Unity + Godot),layers (zero-based indices),frame_range (inclusive zero-based pair, intersected with tag).\nExport format=sheet also accepts extrude (0-256 pixels before scaling) and slice (exact authored name), split_slices (true uses output as a directory), split_layers, split_grid, filename_template, tag_template, border_padding, shape_padding, inner_padding, and trim_by_grid.\nAtlas options: layout (Rows/MaxRects),width,padding,trim,deduplicate,power_of_two,metadata (array/hash/none).\nEdits: revision from inspect, edits:[{layer,frame,x,y,color:[r,g,b,a]}].\nCreate: width,height,output (must not exist), optional background RGBA. Commands: revision,commands:[{op,...}]. Ops: convert-rgb, convert-grayscale(method=luma|hsv|hsl), convert-indexed (dithering=none|floyd-steinberg, factor=0..1, fit_criteria=default|rgb|linear-rgb|xyz|lab, transparent slot, optional palette), add-group(name,parent), add-layer(name,parent), set-layer(layer,name,visible,locked,opacity,parent,blend), fill(layer,frame,x,y,color,tolerance,contiguous), outline(layer,frame,color,corners), shadow(layer,frame,color,offset), move-layer(layer,to), remove-layer(layer), add-frame(frame,duplicate), set-frame(frame,name and/or duration ms), remove-frame(frame), add-tag(tag), set-tag(index,tag), remove-tag(index), shape(layer,frame,kind=line|rectangle|ellipse,x,y,x2,y2,color RGBA,filled). Tags: name,from,to,direction (0 forward/1 reverse/2 pingpong/3 reverse pingpong),repeat (0 infinite),color RGB. All indices start at 0. File commands use input/output.\n";
+pub fn render_document(d: &Document, f: usize) -> Result<Value, String> {
+    render_preview(d, f, &Value::Null, &document_revision(d), MAX_PIXELS)
+}
+
+pub fn render_preview(
+    d: &Document,
+    f: usize,
+    args: &Value,
+    revision: &str,
+    limit: usize,
+) -> Result<Value, String> {
+    let (image, mut metadata) = preview_image(d, f, args, revision, limit)?;
+    let mut png = std::io::Cursor::new(vec![]);
+    image
+        .write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    if limit != MAX_PIXELS && png.get_ref().len() > 5_900_000 {
+        return Err("PNG exceeds the response size limit; request a smaller crop or scale".into());
+    }
+    metadata["mimeType"] = json!("image/png");
+    metadata["data"] = json!(STANDARD.encode(png.get_ref()));
+    Ok(metadata)
+}
+
+fn export_scale(args: &Value) -> Result<usize, String> {
+    if args.get("scale").is_some() {
+        number(args, "scale")
+    } else {
+        Ok(1)
+    }
+}
+
+fn export_animation_resampled(
+    kind: &str,
+    output: &Path,
+    doc: &Document,
+    scale: f32,
+    interpolation: crate::workflows::ExportInterpolation,
+) -> Result<(), String> {
+    match kind {
+        "gif" => formats::export_gif_frames_resampled(
+            output,
+            doc,
+            0,
+            0..doc.durations.len(),
+            scale,
+            interpolation,
+        ),
+        "fli" | "flc" => formats::flic::export_resampled(
+            output,
+            doc,
+            scale,
+            kind == "fli",
+            interpolation,
+            |_, _| Ok(()),
+        ),
+        _ => Err("Unknown animation format".into()),
+    }
+}
+
+/// Save an editor sheet with its metadata and engine sidecars.
+pub fn write_editor_sheet_export(
+    output: &Path,
+    doc: &Document,
+    options: &SheetOptions,
+    slice: Option<&str>,
+) -> Result<(), String> {
+    interchange::export_sheet_for_slice_with_previous(output, output, doc, options, slice)
+}
+
+pub fn write_animation_export(
+    kind: &str,
+    output: &Path,
+    doc: &Document,
+    scale: usize,
+) -> Result<(), String> {
+    write_animation_export_resampled(
+        kind,
+        output,
+        doc,
+        scale as f32,
+        crate::workflows::ExportInterpolation::Nearest,
+    )
+}
+
+#[doc(hidden)]
+pub fn write_animation_export_resampled(
+    kind: &str,
+    output: &Path,
+    doc: &Document,
+    scale: f32,
+    interpolation: crate::workflows::ExportInterpolation,
+) -> Result<(), String> {
+    prepare_output(output.to_path_buf(), true, |temporary| {
+        export_animation_resampled(kind, temporary, doc, scale, interpolation)?;
+        Ok(json!({}))
+    })?
+    .write()
+    .map(|_| ())
+}
+
+pub fn prepare_save(
+    d: &Document,
+    output: PathBuf,
+    revision: &str,
+    replace: bool,
+) -> Result<PreparedExport, String> {
+    let metadata = save_metadata(d, &output, revision)?;
+    prepare_output(output, replace, |temporary| {
+        formats::save(temporary, d)?;
+        Ok(metadata)
+    })
+}
+
+fn save_metadata(d: &Document, output: &Path, revision: &str) -> Result<Value, String> {
+    if !matches!(extension(output), "pixel" | "ase" | "aseprite") {
+        return Err("Choose a .pixel, .ase or .aseprite project path".into());
+    }
+    let mut metadata = inspect_revision(d, revision);
+    metadata["output"] = json!(output);
+    Ok(metadata)
+}
+
+pub fn prepare_png_sequence(
+    doc: &Document,
+    output: PathBuf,
+    args: &Value,
+    revision: &str,
+) -> Result<PreparedExport, String> {
+    prepare_png_sequence_progress(doc, output, args, revision, false, |_, _| Ok(()))
+}
+
+fn sequence_names(doc: &Document) -> Vec<String> {
+    (1..=doc.durations.len())
+        .map(|index| format!("frame-{index:04}.png"))
+        .collect()
+}
+
+fn prepare_png_sequence_progress(
+    doc: &Document,
+    output: PathBuf,
+    args: &Value,
+    revision: &str,
+    replace: bool,
+    mut progress: impl FnMut(usize, usize) -> Result<(), String>,
+) -> Result<PreparedExport, String> {
+    if args.get("frame").is_some() {
+        return Err("PNG sequence export uses all timeline frames".into());
+    }
+    let names = sequence_names(doc);
+    if replace {
+        check_sequence_outputs(&output, &names)?;
+    }
+    let filtered = filter_export_layers(doc, args)?;
+    let prepared = prepare_output_under(output.clone(), replace, true, |temporary| {
+        let mut metadata = Value::Null;
+        for (frame, name) in names.iter().enumerate() {
+            progress(frame, names.len())?;
+            let geometry = preview_geometry(&filtered, frame, args, MAX_PIXELS)?;
+            let frame_metadata = write_raster_region(
+                &temporary.join(name),
+                &filtered,
+                frame,
+                geometry,
+                formats::RasterFormat::Standard(image::ImageFormat::Png),
+                revision,
+            )?;
+            if frame == 0 {
+                metadata = frame_metadata;
+            }
+        }
+        progress(names.len(), names.len())?;
+        metadata
+            .as_object_mut()
+            .ok_or("No frames to export")?
+            .remove("frame");
+        metadata["format"] = json!("png-sequence");
+        metadata["frames"] = json!(names.len());
+        Ok(metadata)
+    })?;
+    Ok(prepared.with_sequence(output, names))
+}
+
+pub fn prepare_export(
+    d: &Document,
+    f: usize,
+    args: &Value,
+    revision: &str,
+) -> Result<PreparedExport, String> {
+    prepare_export_with_progress(d, f, args, revision, |_, _| Ok(()))
+}
+
+pub fn prepare_export_with_progress(
+    d: &Document,
+    f: usize,
+    args: &Value,
+    revision: &str,
+    progress: impl FnMut(usize, usize) -> Result<(), String> + Send,
+) -> Result<PreparedExport, String> {
+    prepare_export_inner(d, f, args, revision, progress)
+}
+
+fn check_tileset_atlas_path(output: &Path) -> Result<(), String> {
+    if !extension(output).eq_ignore_ascii_case("png") {
+        return Err("Choose a .png path for the tileset atlas".into());
+    }
+    Ok(())
+}
+
+fn tileset_atlas_layout(
+    d: &Document,
+    args: &Value,
+) -> Result<interchange::TilesetAtlasLayout, String> {
+    if ["frame", "region", "scale"]
+        .iter()
+        .any(|key| args.get(key).is_some())
+    {
+        return Err("Tileset atlases use authored tiles at native size".into());
+    }
+    let layers = args
+        .get("layers")
+        .map(|value| {
+            serde_json::from_value::<Vec<usize>>(value.clone()).map_err(|_| "Invalid layer list")
+        })
+        .transpose()?;
+    let scope = layers.as_deref().map_or(
+        interchange::TilesetAtlasScope::Visible,
+        interchange::TilesetAtlasScope::Selected,
+    );
+    let columns = args
+        .get("columns")
+        .map(|_| number(args, "columns"))
+        .transpose()?;
+    interchange::plan_tileset_atlas(d, scope, columns)
+}
+
+fn write_tileset_atlas(
+    path: &Path,
+    d: &Document,
+    args: &Value,
+    revision: &str,
+) -> Result<Value, String> {
+    let layout = tileset_atlas_layout(d, args)?;
+    let image = interchange::render_tileset_atlas(d, &layout);
+    file_io::write_image_as(path, &image, image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?;
+    let mut metadata = serde_json::to_value(layout).map_err(|error| error.to_string())?;
+    metadata["format"] = json!("tileset-atlas");
+    metadata["revision"] = json!(revision);
+    Ok(metadata)
+}
+
+fn prepare_export_inner(
+    d: &Document,
+    f: usize,
+    args: &Value,
+    revision: &str,
+    mut progress: impl FnMut(usize, usize) -> Result<(), String>,
+) -> Result<PreparedExport, String> {
+    let output = path(args, "output")?;
+    let replace = args["overwrite"] == true;
+    if args["format"] == "png-sequence" {
+        return prepare_png_sequence_progress(d, output, args, revision, replace, progress);
+    }
+    if args["format"] == "tileset-atlas" {
+        check_tileset_atlas_path(&output)?;
+        return prepare_output_under(output, replace, false, |temporary| {
+            progress(0, 1)?;
+            let metadata = write_tileset_atlas(temporary, d, args, revision)?;
+            progress(1, 1)?;
+            Ok(metadata)
+        });
+    }
+    let kind = extension(&output).to_ascii_lowercase();
+    let raster = formats::raster_format(&kind);
+    if args.get("format").is_some_and(|value| {
+        value != kind.as_str()
+            && !(raster.is_some() && value.as_str().and_then(formats::raster_format) == raster)
+    }) {
+        return Err("Export format must match the output extension".into());
+    }
+    prepare_output_under(output, replace, false, |temporary| {
+        match kind.as_str() {
+            _ if let Some(format) = raster => {
+                progress(0, 1)?;
+                let sprite = filter_export_layers(d, args)?;
+                let geometry = preview_geometry(&sprite, f, args, MAX_PIXELS)?;
+                formats::validate_raster_size(format, geometry.width, geometry.height, geometry.scale)?;
+                let metadata = write_raster_region(temporary, &sprite, f, geometry, format, revision)?;
+                progress(1, 1)?;
+                Ok(metadata)
+            }
+            "gif" | "fli" | "flc" => {
+                if ["frame", "region"]
+                    .iter()
+                    .any(|key| args.get(key).is_some())
+                {
+                    return Err("Animation export uses the whole canvas and all frames".into());
+                }
+                let scale = export_scale(args)?;
+                let flic = matches!(kind.as_str(), "fli" | "flc");
+                let (width, height) = if flic {
+                    formats::flic::dimensions(d, scale, kind == "fli")?
+                } else {
+                    formats::animation_dimensions(d, scale)?
+                };
+                let filtered = filter_export_layers(d, args)?;
+                if flic {
+                    formats::flic::export(temporary,&filtered,scale,kind == "fli",&mut progress)?;
+                } else {
+                    formats::export_gif_progress(temporary, &filtered, scale, &mut progress)?;
+                }
+                progress(d.durations.len(), d.durations.len())?;
+                Ok(
+                    json!({"revision":revision,"format":kind,"width":width,"height":height,"scale":scale,"frames":d.durations.len()}),
+                )
+            }
+            _ => Err(
+                "Choose a supported image or animation path, or set format to png-sequence or tileset-atlas"
+                    .into(),
+            ),
+        }
+    })
+}
+
+pub fn changed_cel_bounds(before: &Document, after: &Document) -> Value {
+    let mut changes = Vec::new();
+    for (layer, image_layer) in after.layers.iter().enumerate() {
+        for (frame, pixels) in image_layer.cels.iter().enumerate() {
+            let old = before
+                .layers
+                .get(layer)
+                .and_then(|l| l.cels.get(frame))
+                .filter(|_| before.width == after.width && before.height == after.height);
+            if old.is_some_and(|old| old.shares_storage(pixels)) {
+                continue;
+            }
+            let (mut x, mut y, mut right, mut bottom) = (after.width, after.height, 0, 0);
+            let mut include = |i| {
+                let px = i % after.width;
+                let py = i / after.width;
+                x = x.min(px);
+                y = y.min(py);
+                right = right.max(px + 1);
+                bottom = bottom.max(py + 1);
+            };
+            pixels.visit_nonclear(|i, pixel| {
+                if pixel != old.map_or(CLEAR, |old| old[i]) {
+                    include(i);
+                }
+            });
+            if let Some(old) = old {
+                old.visit_nonclear(|i, _| {
+                    if pixels[i] == CLEAR {
+                        include(i);
+                    }
+                });
+            }
+            if right > x && bottom > y {
+                changes.push(json!({"layer":layer,"frame":frame,"x":x,"y":y,"width":right-x,"height":bottom-y}));
+            }
+        }
+    }
+    json!(changes)
+}
+
+fn filter_export_layers<'a>(
+    d: &'a Document,
+    args: &Value,
+) -> Result<std::borrow::Cow<'a, Document>, String> {
+    let layers = export_layer_indices(args)?;
+    workflows::filter_layers_for_export(d, layers.as_deref())
+}
+
+fn export_layer_indices(args: &Value) -> Result<Option<Vec<usize>>, String> {
+    args.get("layers")
+        .map(|indices| {
+            serde_json::from_value(indices.clone()).map_err(|_| "Invalid layer list".into())
+        })
+        .transpose()
+}
+
+fn preview_image(
+    d: &Document,
+    f: usize,
+    args: &Value,
+    revision: &str,
+    limit: usize,
+) -> Result<(image::RgbaImage, Value), String> {
+    let sprite = filter_export_layers(d, args)?;
+    preview_composite(&sprite, f, args, revision, limit)
+}
+
+#[derive(Clone, Copy)]
+struct RenderGeometry {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    scale: usize,
+}
+
+fn preview_geometry(
+    sprite: &Document,
+    f: usize,
+    args: &Value,
+    limit: usize,
+) -> Result<RenderGeometry, String> {
+    if f >= sprite.durations.len() {
+        return Err("Invalid frame".into());
+    }
+    let (x, y, w, h) = if let Some(region) = args.get("region") {
+        (
+            number(region, "x")?,
+            number(region, "y")?,
+            number(region, "width")?,
+            number(region, "height")?,
+        )
+    } else {
+        (0, 0, sprite.width, sprite.height)
+    };
+    if w == 0
+        || h == 0
+        || x.checked_add(w).is_none_or(|v| v > sprite.width)
+        || y.checked_add(h).is_none_or(|v| v > sprite.height)
+    {
+        return Err("Render region must be inside the canvas".into());
+    }
+    let scale = if args.get("scale").is_some() {
+        number(args, "scale")?
+    } else {
+        1
+    };
+    if scale == 0
+        || w.saturating_mul(h)
+            .saturating_mul(scale)
+            .saturating_mul(scale)
+            > limit
+    {
+        return Err(format!(
+            "Render scale must be positive and output must fit {limit} pixels"
+        ));
+    }
+    Ok(RenderGeometry {
+        x,
+        y,
+        width: w,
+        height: h,
+        scale,
+    })
+}
+
+fn preview_composite(
+    sprite: &Document,
+    f: usize,
+    args: &Value,
+    revision: &str,
+    limit: usize,
+) -> Result<(image::RgbaImage, Value), String> {
+    let geometry = preview_geometry(sprite, f, args, limit)?;
+    let (image, metadata) = compose_region(sprite, f, geometry, revision)?;
+    Ok((
+        crate::workflows::scale_image(&image, geometry.scale)?,
+        metadata,
+    ))
+}
+
+fn compose_region(
+    sprite: &Document,
+    f: usize,
+    geometry: RenderGeometry,
+    revision: &str,
+) -> Result<(image::RgbaImage, Value), String> {
+    let RenderGeometry {
+        x,
+        y,
+        width: w,
+        height: h,
+        ..
+    } = geometry;
+    let pixels = crate::color::display_pixels(sprite, f).unwrap_or_else(|_| sprite.composite(f));
+    let cropped = (y..y + h)
+        .flat_map(|row| {
+            pixels[row * sprite.width + x..row * sprite.width + x + w]
+                .iter()
+                .flatten()
+                .copied()
+        })
+        .collect();
+    let image = image::RgbaImage::from_raw(w as u32, h as u32, cropped).ok_or("Invalid image")?;
+    Ok((image, region_metadata(sprite, f, geometry, revision)))
+}
+
+fn write_raster_region(
+    path: &Path,
+    sprite: &Document,
+    frame: usize,
+    geometry: RenderGeometry,
+    format: formats::RasterFormat,
+    revision: &str,
+) -> Result<Value, String> {
+    if format == formats::RasterFormat::Standard(image::ImageFormat::Png) {
+        formats::validate_raster_size(format, geometry.width, geometry.height, geometry.scale)?;
+        formats::export_png_region(
+            path,
+            sprite,
+            frame,
+            [geometry.x, geometry.y, geometry.width, geometry.height],
+            geometry.scale,
+        )?;
+        return Ok(region_metadata(sprite, frame, geometry, revision));
+    }
+    let (image, metadata) = compose_region(sprite, frame, geometry, revision)?;
+    formats::write_raster_image(path, &image, format, geometry.scale)?;
+    Ok(metadata)
+}
+
+fn region_metadata(sprite: &Document, f: usize, geometry: RenderGeometry, revision: &str) -> Value {
+    let RenderGeometry {
+        x,
+        y,
+        width: w,
+        height: h,
+        scale,
+    } = geometry;
+    let layers: Vec<_> = sprite
+        .layers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, _)| {
+            let mut parent = Some(i);
+            while let Some(j) = parent {
+                if !sprite.layers[j].visible {
+                    return None;
+                }
+                parent = sprite.layers[j].parent;
+            }
+            Some(i)
+        })
+        .collect();
+    json!({"revision":revision,"frame":f,"layers":layers,"scale":scale,
+        "canvas_width":sprite.width,"canvas_height":sprite.height,"width":w*scale,"height":h*scale,
+        "region":{"x":x,"y":y,"width":w,"height":h}})
+}
